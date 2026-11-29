@@ -1,3 +1,5 @@
+import { SpikeCounter } from './map/secrets';
+import { AudioSettingsSync } from './audio/AudioSettingsSync';
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GameMap } from './map/GameMap';
 import type { GameMapHandle, MarkerState } from './map/GameMap';
@@ -8,16 +10,19 @@ import { GAMES } from './games/registry';
 import { sfx } from './audio/sfx';
 import { buzzTap } from './audio/haptics';
 import { GameProvider, useGame } from './state/GameContext';
-import { activeProfile, nextStopId, returnLegKey, stopIndex } from './state/reducer';
-import { DIFFICULTY, MAIN_STOPS, badgeName, treasureXp } from './state/rules';
+import { activeProfile, nextStopId, returnLegKey, spikeName, stopIndex } from './state/reducer';
+import { COIN_SPIKE, DIFFICULTY, MAIN_STOPS, badgeName, treasureXp } from './state/rules';
 import { Sheet } from './components/Sheet';
 import { HUD } from './components/HUD';
 import { ProfileScreen } from './components/ProfileScreen';
 import { StoryCard } from './components/StoryCard';
 import { StopCard } from './components/StopCard';
 import { RiddleCard } from './components/RiddleCard';
+import type { PickOptions } from './map/pick';
 import { SummaryCard } from './components/SummaryCard';
 import { MenuSheet } from './components/MenuSheet';
+import { ShopSheet } from './gear/ShopSheet';
+import type { Look } from './gear/look';
 import { Leaderboard } from './components/Leaderboard';
 import { ReturnCard } from './finale/ReturnCard';
 import { FragmentPuzzle } from './finale/FragmentPuzzle';
@@ -28,7 +33,7 @@ import type { Stop } from './data/stops';
 const DEBUG = typeof location !== 'undefined' && location.search.includes('debug');
 const newId = () => (globalThis.crypto?.randomUUID?.() ?? `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`);
 
-interface Toast { id: number; text: string; kind: 'unlock' | 'fragment' | 'badge' }
+interface Toast { id: number; text: string; kind: 'unlock' | 'fragment' | 'badge' | 'spike' }
 
 function ChallengeFlow({ profile, run, stop, paused, onFinish }: { profile: Profile; run: Run; stop: Stop; paused: boolean; onFinish: (s: 1 | 2 | 3) => void }) {
   const [started, setStarted] = useState(false);
@@ -51,7 +56,7 @@ function Game() {
   const mapRef = useRef<GameMapHandle>(null);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [overlay, setOverlay] = useState<null | 'menu' | 'leaderboard'>(null);
+  const [overlay, setOverlay] = useState<null | 'menu' | 'leaderboard' | 'shop'>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [announce, setAnnounce] = useState('');
   const queue = useRef<Toast[]>([]);
@@ -129,6 +134,16 @@ function Game() {
     seen.current = n;
   }, [run, ready, key, pushToast]);
 
+  // a golden spike was found (map hook in phase 2 dispatches findSpike): toast it once per profile
+  const spikeSeen = useRef({ id: '', n: 0 });
+  const spikes = profile?.spikes;
+  useEffect(() => {
+    if (!profile || !spikes) { spikeSeen.current = { id: '', n: 0 }; return; }
+    const s = spikeSeen.current;
+    if (s.id === profile.id && spikes.length > s.n) pushToast(`Golden spike found: ${spikeName(spikes[spikes.length - 1])}! +${COIN_SPIKE} coins`, 'spike');
+    spikeSeen.current = { id: profile.id, n: spikes.length };
+  }, [profile?.id, spikes, pushToast]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const walk = useCallback(async () => {
     const r = runRef.current;
     if (!r || r.phase !== 'travel' || busy) return;
@@ -150,19 +165,26 @@ function Game() {
   }, [busy, dispatch]);
 
   // close the menu if the player/run changes under it
-  useEffect(() => { setOverlay(null); }, [key]);
+  const shopAfterPick = useRef(false);
+  useEffect(() => { setOverlay(shopAfterPick.current ? 'shop' : null); shopAfterPick.current = false; }, [key]);
 
   const target = run ? nextStopId(run) : null;
   const targetStop = target ? STOPS[stopIndex(target)] : null;
   const tier = profile ? DIFFICULTY[profile.difficulty].tier : 'medium';
-  const riddle = target ? getRiddle(target, tier) : null;
-  const hat = profile ? hatColor(profile.avatar) : hatColor('red');
+  const riddle = useMemo(() => (target ? getRiddle(target, tier, run?.seed) : null), [target, tier, run?.seed]);
+  const pickOnMap = useCallback((o: PickOptions) => mapRef.current?.pick(o) ?? Object.assign(() => {}, { mark: () => {} }), []);
+  const avatarId = profile?.avatar, gearHat = profile?.gear.equipped.hat, gearPack = profile?.gear.equipped.pack, gearPet = profile?.gear.equipped.pet;
+  const look = useMemo<Look>(
+    () => ({ color: hatColor(avatarId ?? 'red'), hat: gearHat, pack: gearPack, pet: gearPet }),
+    [avatarId, gearHat, gearPack, gearPet],
+  );
   const phase = run?.phase;
   const overlayOpen = overlay !== null;
 
   return (
     <div className="app">
-      <GameMap ref={mapRef} states={states} legs={legs} hat={hat} onReady={() => setReady(true)} />
+      <AudioSettingsSync />
+      <GameMap ref={mapRef} states={states} legs={legs} look={look} foundSpikes={profile?.spikes} onSpike={(id) => dispatch({ type: 'findSpike', id })} onReady={() => setReady(true)} />
 
       {!ready && (
         <div className="loading" role="status">
@@ -173,9 +195,11 @@ function Game() {
 
       {profile && run && <HUD profile={profile} run={run} onMenu={() => setOverlay('menu')} />}
 
-      <div className="toasts" role="status" aria-live="polite">
-        {toast && <div key={toast.id} className={`toast ${toast.kind}`}>{toast.text}</div>}
-      </div>
+      {!overlayOpen && (
+        <div className="toasts" role="status" aria-live="polite">
+          {toast && <div key={toast.id} className={`toast ${toast.kind}`}>{toast.text}</div>}
+        </div>
+      )}
       <div className="sr-only" role="status" aria-live="polite">{announce}</div>
 
       {profile && run && (phase === 'travel' || phase === 'walking') && targetStop && (
@@ -218,6 +242,7 @@ function Game() {
             onCreate={(p) => dispatch({ type: 'createProfile', id: newId(), ...p, now: Date.now() })}
             onDelete={(id) => dispatch({ type: 'deleteProfile', id })}
             onLeaderboard={() => setOverlay('leaderboard')}
+            onShop={(id) => { shopAfterPick.current = true; dispatch({ type: 'selectProfile', id, now: Date.now() }); }}
           />
         )}
         {profile && run && phase === 'intro' && <StoryCard name={profile.name} onBegin={() => dispatch({ type: 'continueIntro' })} />}
@@ -238,10 +263,12 @@ function Game() {
             state={run.riddles[target]}
             difficulty={profile.difficulty}
             paused={overlayOpen}
+            pick={pickOnMap}
+            mapReady={ready}
             bonus={!!targetStop?.bonus}
-            onAnswer={(choice) => {
-              if (choice === riddle.answer) setBusy(true); // the unlock fly-to starts next; keep Walk disabled until it ends
-              dispatch({ type: 'answerRiddle', choice });
+            onAnswer={(correct, mark) => {
+              if (correct) setBusy(true); // the unlock fly-to starts next; keep Walk disabled until it ends
+              dispatch({ type: 'answerRiddle', correct, mark });
             }}
             onHint={() => dispatch({ type: 'useHint' })}
             onTimeout={() => dispatch({ type: 'riddleTimeout' })}
@@ -253,7 +280,7 @@ function Game() {
           <ReturnCard key={key} name={profile.name} fromTheme={STOPS[atIdx].theme} onGo={walkBack} />
         )}
         {profile && run && phase === 'finale' && run.finaleStep === 'puzzle' && (
-          <FragmentPuzzle key={key} paused={overlayOpen} onSolved={() => dispatch({ type: 'puzzleSolved' })} />
+          <FragmentPuzzle key={key} difficulty={profile.difficulty} paused={overlayOpen} onSolved={() => dispatch({ type: 'puzzleSolved' })} />
         )}
         {profile && run && phase === 'finale' && (run.finaleStep === 'chest' || run.finaleStep === 'done') && (
           <TreasureChest
@@ -268,20 +295,23 @@ function Game() {
           />
         )}
         {profile && run && phase === 'summary' && (
-          <SummaryCard profile={profile} run={run} onLeaderboard={() => setOverlay('leaderboard')} onAgain={() => dispatch({ type: 'resetRun', now: Date.now() })} onSwitch={() => dispatch({ type: 'selectProfile', id: null, now: Date.now() })} />
+          <SummaryCard profile={profile} run={run} onLeaderboard={() => setOverlay('leaderboard')} onAgain={() => dispatch({ type: 'resetRun', now: Date.now() })} onSwitch={() => dispatch({ type: 'selectProfile', id: null, now: Date.now() })} onShop={() => setOverlay('shop')} />
         )}
       </div>
 
       {profile && overlay === 'menu' && (
         <MenuSheet
           profile={profile}
+          spikeCounter={<SpikeCounter found={profile.spikes} />}
           onClose={() => setOverlay(null)}
           onDifficulty={(difficulty) => dispatch({ type: 'setDifficulty', difficulty })}
           onLeaderboard={() => setOverlay('leaderboard')}
+          onShop={() => setOverlay('shop')}
           onSwitch={() => { setOverlay(null); dispatch({ type: 'selectProfile', id: null, now: Date.now() }); }}
           onRestart={() => { setOverlay(null); dispatch({ type: 'resetRun', now: Date.now() }); }}
         />
       )}
+      {profile && overlay === 'shop' && <ShopSheet profile={profile} onClose={() => setOverlay(null)} />}
       {overlay === 'leaderboard' && (
         <Leaderboard profiles={state.profiles} activeId={state.activeId} onClose={() => setOverlay(profile && run?.phase !== 'summary' ? 'menu' : null)} />
       )}
